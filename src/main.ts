@@ -1122,7 +1122,7 @@ function handleKeyPressDirect(key: KeyDefinition) {
     }
 
     if (key.code === 0x5D) {
-        // 按 ㄅ/En 不需要前端自行翻轉版面，完全依賴偵測機制自然變換版面
+        // 按 ㄅ/En 不需要前端自行翻轉版面，直接送出切換輸入法訊號並依據偵測結果自然更新
         invoke('toggle_ime_key');
         return;
     }

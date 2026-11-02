@@ -11,7 +11,10 @@ use windows::Win32::UI::Input::Ime::{
 unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     let mut pid = 0;
     let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid != 31588 && pid != 6164 && pid != 36212 {
+    let mut class_buf = [0u16; 256];
+    let clen = GetClassNameW(hwnd, &mut class_buf);
+    let class_name = String::from_utf16_lossy(&class_buf[..clen as usize]);
+    if !class_name.contains("Notepad") {
         return BOOL(1);
     }
 

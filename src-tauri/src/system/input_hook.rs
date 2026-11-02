@@ -157,8 +157,8 @@ unsafe extern "system" fn keyboard_hook_proc(
                         let down_time = SHIFT_DOWN_TIME.load(Ordering::SeqCst);
                         let elapsed = now.saturating_sub(down_time);
                         if elapsed < 500 && crate::system::input_detector::WAS_CHINESE_LAYOUT.load(Ordering::Relaxed) {
-                            let target = crate::system::input_detector::get_effective_target_hwnd();
-                            crate::system::input_detector::toggle_window_ime(target);
+                            let current = crate::system::input_detector::LAST_ZH_STATE.load(Ordering::Relaxed);
+                            crate::system::input_detector::LAST_ZH_STATE.store(!current, Ordering::Relaxed);
                             std::thread::spawn(|| {
                                 std::thread::sleep(std::time::Duration::from_millis(60));
                                 crate::system::input_detector::update_osk_state();

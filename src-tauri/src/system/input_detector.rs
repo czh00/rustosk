@@ -20,7 +20,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::Input::Ime::{
-    ImmGetDefaultIMEWnd, IME_CMODE_NATIVE,
+    ImmGetContext, ImmGetConversionStatus, ImmGetDefaultIMEWnd, ImmGetOpenStatus,
+    ImmReleaseContext, IME_CMODE_NATIVE, IME_CONVERSION_MODE, IME_SENTENCE_MODE,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -33,10 +34,8 @@ lazy_static! {
     pub static ref OSK_HWND: AtomicUsize = AtomicUsize::new(0);
     static ref DIAG_ID: AtomicUsize = AtomicUsize::new(0);
     pub static ref WAS_CHINESE_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    static ref LAST_ZH_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub static ref LAST_ZH_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ref LAST_FOREGROUND_HWND: AtomicUsize = AtomicUsize::new(0);
-    static ref WINDOW_IME_MAP: Mutex<std::collections::HashMap<usize, bool>> = Mutex::new(std::collections::HashMap::new());
-    static ref LAST_IMM_STATE_MAP: Mutex<std::collections::HashMap<usize, (usize, usize)>> = Mutex::new(std::collections::HashMap::new());
     static ref EVENT_TRIGGER: (std::sync::mpsc::Sender<()>, Mutex<std::sync::mpsc::Receiver<()>>) = {
         let (tx, rx) = std::sync::mpsc::channel();
         (tx, Mutex::new(rx))
@@ -44,65 +43,14 @@ lazy_static! {
 }
 
 pub fn clear_imm_confirmed() {
-    if let Ok(mut map) = LAST_IMM_STATE_MAP.lock() {
-        map.clear();
-    }
+    // 保留以維持 hook 調用相容性
 }
 
-pub fn get_effective_target_hwnd() -> usize {
-    let fg_hwnd = unsafe { GetForegroundWindow() };
-    let fg_val = fg_hwnd.0 as usize;
-    let osk_hwnd = OSK_HWND.load(Ordering::Relaxed);
-    if osk_hwnd != 0 && fg_val == osk_hwnd {
-        LAST_FOREGROUND_HWND.load(Ordering::Relaxed)
-    } else if fg_val != 0 {
-        fg_val
-    } else {
-        LAST_FOREGROUND_HWND.load(Ordering::Relaxed)
-    }
-}
 
-pub fn set_window_ime(hwnd: usize, is_zh: bool) {
-    if hwnd == 0 {
-        return;
-    }
-    if let Ok(mut map) = WINDOW_IME_MAP.lock() {
-        map.insert(hwnd, is_zh);
-        if map.len() > 64 {
-            map.retain(|&h, _| unsafe {
-                windows::Win32::UI::WindowsAndMessaging::IsWindow(HWND(h as _)).as_bool()
-            });
-        }
-    }
-}
-
-pub fn get_or_default_window_ime(hwnd: usize, default_zh: bool) -> bool {
-    if hwnd == 0 {
-        return default_zh;
-    }
-    if let Ok(mut map) = WINDOW_IME_MAP.lock() {
-        if let Some(&val) = map.get(&hwnd) {
-            val
-        } else {
-            map.insert(hwnd, default_zh);
-            default_zh
-        }
-    } else {
-        default_zh
-    }
-}
-
-pub fn toggle_window_ime(hwnd: usize) -> bool {
-    let current = get_or_default_window_ime(hwnd, true);
-    let new_val = !current;
-    set_window_ime(hwnd, new_val);
-    new_val
-}
 
 #[tauri::command]
 pub fn toggle_pime_mode() -> bool {
-    let target = get_effective_target_hwnd();
-    let new_val = toggle_window_ime(target);
+    let new_val = !LAST_ZH_STATE.load(Ordering::Relaxed);
     LAST_ZH_STATE.store(new_val, Ordering::Relaxed);
     if let Ok(guard) = GLOBAL_WINDOW.lock() {
         if let Some(window) = guard.as_ref() {
@@ -114,19 +62,24 @@ pub fn toggle_pime_mode() -> bool {
 
 #[tauri::command]
 pub fn set_pime_mode(is_zh: bool) {
-    let target = get_effective_target_hwnd();
-    set_window_ime(target, is_zh);
     LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
 }
 
 #[tauri::command]
 pub fn toggle_ime_key() {
-    let target = get_effective_target_hwnd();
-    toggle_window_ime(target);
+    let target_val = get_effective_target_hwnd();
+    if target_val != 0 {
+        unsafe {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            if fg.0 as usize != target_val {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(HWND(target_val as _));
+            }
+        }
+    }
 
     crate::system::keyboard_simulator::simulate_key_native(0xA0, false);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(35));
         crate::system::keyboard_simulator::simulate_key_native(0xA0, true);
         std::thread::sleep(Duration::from_millis(60));
         update_osk_state();
@@ -149,10 +102,8 @@ pub fn get_window_class(hwnd: windows::Win32::Foundation::HWND) -> String {
     }
 }
 
-// Get the title of the foreground window
-pub fn get_foreground_name() -> String {
+pub fn get_window_display_name(hwnd: HWND) -> String {
     unsafe {
-        let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
             return "Unknown".to_string();
         }
@@ -167,6 +118,13 @@ pub fn get_foreground_name() -> String {
 
         let process_name = get_process_name(hwnd);
         format!("{} ({})", process_name, title)
+    }
+}
+
+#[allow(dead_code)]
+pub fn get_foreground_name() -> String {
+    unsafe {
+        get_window_display_name(GetForegroundWindow())
     }
 }
 
@@ -201,6 +159,63 @@ pub fn get_process_name(hwnd: HWND) -> String {
         }
     }
     "Unknown".to_string()
+}
+
+pub fn is_shell_or_transient_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return true;
+    }
+    let class = get_window_class(hwnd);
+    let proc = get_process_name(hwnd).to_lowercase();
+    let is_search_or_start = crate::system::window_manager::is_search_or_start_window(hwnd);
+
+    if is_search_or_start {
+        return false;
+    }
+
+    class == "Shell_TrayWnd"
+        || class == "Shell_SecondaryTrayWnd"
+        || class == "Progman"
+        || class == "WorkerW"
+        || class == "TaskSwitcherWnd"
+        || class == "XamlExplorerHostIslandWindow"
+        || class == "MultitaskingViewFrame"
+        || (proc == "explorer.exe" && class == "Windows.UI.Core.CoreWindow")
+}
+
+pub fn is_ime_window_class_or_proc(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let class = get_window_class(hwnd);
+    let proc = get_process_name(hwnd).to_lowercase();
+    let is_search_or_start = crate::system::window_manager::is_search_or_start_window(hwnd);
+
+    if is_search_or_start {
+        return false;
+    }
+
+    class.contains("IME")
+        || class.contains("Candidate")
+        || class == "LibImeWindow"
+        || class.contains("Weasel")
+        || (class == "Windows.UI.Core.CoreWindow" && proc == "textinputhost.exe")
+}
+
+pub fn get_effective_target_hwnd() -> usize {
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_val = fg_hwnd.0 as usize;
+    let osk_hwnd = OSK_HWND.load(Ordering::Relaxed);
+
+    if fg_val == 0
+        || (osk_hwnd != 0 && fg_val == osk_hwnd)
+        || is_ime_window_class_or_proc(fg_hwnd)
+        || is_shell_or_transient_window(fg_hwnd)
+    {
+        LAST_FOREGROUND_HWND.load(Ordering::Relaxed)
+    } else {
+        fg_val
+    }
 }
 
 // Check if the current focused thread has a blinking caret (i.e. is an input field)
@@ -253,13 +268,10 @@ pub fn is_ime_active() -> bool {
     is_ime_active_details(false)
 }
 
-/// 偵測輸入法中英狀態：
+/// 偵測輸入法中英狀態（即時動態偵測，不紀錄視窗輸入法狀態）：
 /// 1. 檢查鍵盤佈局語系 (HKL)，若非中文直接回傳 false (英文)
-/// 2. 優先嘗試 WM_IME_CONTROL (支援 Weasel 小狼毫等 IMM32 輸入法)
-/// 3. 標準 IMM32 API 偵測 (支援微軟新注音及具備 IMC 轉換狀態之輸入法)
-/// 4. 若皆無 IMM32 回應，則判定為純 TSF 輸入法 (如 PIME 新酷音)：
-///    - 若為程式視窗切換 (is_app_switch)，新視窗在繁中佈局預設為中文模式
-///    - 若為同視窗，依循使用者手動切換狀態 (PIME_ZH_MODE)，避免背景輪詢誤判覆蓋
+/// 2. 針對標準 IMM32 輸入法 (微軟新注音、小狼毫 Weasel 等) 使用 WM_IME_CONTROL 進行即時查詢
+/// 3. 若為純 TSF 輸入法或無 IMM 回應，維持當前全域狀態
 pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
     const IMC_GETCONVERSIONMODE: usize = 0x0001;
     const IMC_GETOPENSTATUS: usize = 0x0005;
@@ -278,9 +290,7 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
         let target_top_hwnd = HWND(target_val as _);
 
         // 若前景視窗為輸入法候選字視窗 (包含 PIME 的 LibImeWindow、Weasel 小狼毫、微軟新注音 Candidate)，必定處於中文選字狀態
-        let fg_class = get_window_class(hwnd_fore);
-        if fg_class.contains("IME") || fg_class.contains("Candidate") || fg_class == "LibImeWindow" || fg_class.contains("Weasel") {
-            set_window_ime(target_val, true);
+        if is_ime_window_class_or_proc(hwnd_fore) {
             LAST_ZH_STATE.store(true, Ordering::Relaxed);
             return true;
         }
@@ -291,7 +301,6 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
             windows::core::PCWSTR::null(),
         ) {
             if !libime_hwnd.0.is_null() && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(libime_hwnd).as_bool() {
-                set_window_ime(target_val, true);
                 LAST_ZH_STATE.store(true, Ordering::Relaxed);
                 return true;
             }
@@ -324,7 +333,6 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
         // 若當前鍵盤佈局明確不是中文語系 (例如英文 0x0409)，直接判定為英文模式
         if (hkl.0 as usize) != 0 && !is_chinese_layout {
             WAS_CHINESE_LAYOUT.store(false, Ordering::Relaxed);
-            set_window_ime(target_val, false);
             LAST_ZH_STATE.store(false, Ordering::Relaxed);
             return false;
         }
@@ -338,8 +346,8 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
             ImmGetDefaultIMEWnd(target_top_hwnd)
         };
 
-        // 2. 針對標準 IMM32 輸入法 (微軟新注音、小狼毫 Weasel)
-        // 使用 WM_IME_CONTROL 進行即時硬體/系統層狀態獲取
+        // 2. 針對標準 IMM32 輸入法 (微軟新注音、小狼毫 Weasel 等)
+        // 每次切換視窗皆即時偵測目標視窗當前真實狀態，不紀錄視窗狀態
         if !effective_ime_wnd.0.is_null() {
             let mut res_open: usize = 0;
             let mut res_conv: usize = 0;
@@ -366,50 +374,52 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
 
             if ok_open.0 != 0 {
                 let is_open = res_open != 0;
-                let is_native = ok_conv.0 != 0 && ((res_conv as u32 & IME_CMODE_NATIVE.0) != 0);
+                let is_native = (res_conv as u32 & IME_CMODE_NATIVE.0) != 0;
 
-                let mut state_changed = false;
-                if let Ok(mut imm_map) = LAST_IMM_STATE_MAP.lock() {
-                    if let Some(&(last_open, last_conv)) = imm_map.get(&target_val) {
-                        if last_open != res_open || (ok_conv.0 != 0 && last_conv != res_conv) {
-                            state_changed = true;
-                            imm_map.insert(target_val, (res_open, res_conv));
-                        }
-                    } else {
-                        // 初次進入視窗記錄當前 IMM 數值，若為微軟新注音 (is_open 且 ok_conv 有效) 則進行初始同步
-                        imm_map.insert(target_val, (res_open, res_conv));
-                        if is_open && ok_conv.0 != 0 {
-                            set_window_ime(target_val, is_native);
-                            LAST_ZH_STATE.store(is_native, Ordering::Relaxed);
-                            return is_native;
-                        }
-                    }
+                // A. 微軟新注音 / 微軟拼音：ok_conv 成功且 res_conv != 0
+                // 在微軟新注音下，輸入法開啟時以 native 旗標區分中英
+                if ok_conv.0 != 0 && res_conv != 0 {
+                    let is_zh = is_open && is_native;
+                    LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
+                    return is_zh;
                 }
 
-                if state_changed {
-                    // 微軟新注音：is_open 為 true 且 ok_conv 有效，以 is_native 判斷中英文
-                    if is_open && ok_conv.0 != 0 {
-                        set_window_ime(target_val, is_native);
-                        LAST_ZH_STATE.store(is_native, Ordering::Relaxed);
-                        return is_native;
-                    }
-                    // 小狼毫 Weasel：以 is_open (res_open != 0) 判斷中英文
-                    if ok_open.0 != 0 {
-                        set_window_ime(target_val, is_open);
-                        LAST_ZH_STATE.store(is_open, Ordering::Relaxed);
-                        return is_open;
+                // B. 小狼毫 Weasel 及其他標準 IMM32 輸入法：
+                // 依據 IMM32 規範，res_open != 0 為中文，res_open == 0 為英文
+                // 即時依據當前視窗狀態回傳，不記錄也不依賴舊狀態
+                let is_zh = is_open;
+                LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
+                return is_zh;
+            }
+        }
+
+        // 2.2 若 SendMessageTimeout (WM_IME_CONTROL) 無回應，嘗試標準 ImmGetContext (直接讀取記憶體 IMC 狀態，極速且不受頂層視窗限制)
+        for &h in &[gui_info.hwndFocus, target_hwnd, target_top_hwnd] {
+            if !h.0.is_null() {
+                let himc = ImmGetContext(h);
+                if !himc.0.is_null() {
+                    let is_open = ImmGetOpenStatus(himc).as_bool();
+                    let mut conv = IME_CONVERSION_MODE(0);
+                    let mut sent = IME_SENTENCE_MODE(0);
+                    let ok_conv = ImmGetConversionStatus(himc, Some(&mut conv), Some(&mut sent)).as_bool();
+                    let _ = ImmReleaseContext(h, himc);
+
+                    if ok_conv && conv.0 != 0 {
+                        let is_zh = is_open && ((conv.0 & IME_CMODE_NATIVE.0) != 0);
+                        LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
+                        return is_zh;
+                    } else {
+                        let is_zh = is_open;
+                        LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
+                        return is_zh;
                     }
                 }
             }
         }
 
-        // 3. 純 TSF 輸入法 (如 PIME 新酷音) 及穩態維持：
-        // 避免因小狼毫或舊視窗殘留之 IMM32 靜態數值覆蓋 PIME 的 Shift 切換；
-        // 讀取該目標視窗各自獨立記憶的輸入法狀態；初次開啟之視窗預設為中文模式。
-        // 當使用者按實體 Shift 鍵或 ㄅ/En 按鈕切換時，該視窗狀態被即時翻轉並持續保存。
-        let is_zh = get_or_default_window_ime(target_val, true);
-        LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
-        is_zh
+        // 3. 純 TSF 輸入法 (如 PIME 新酷音) 或無 IMM 回應時：
+        // 維持當前全域狀態 (不記憶個別視窗狀態)
+        LAST_ZH_STATE.load(Ordering::Relaxed)
     }
 }
 
@@ -508,40 +518,43 @@ pub fn get_clipboard_text() -> String {
 }
 
 pub fn update_osk_state() {
-    let mut has_caret = check_caret();
-    if !has_caret {
-        has_caret = check_uia();
-    }
-    let app_name = get_foreground_name();
-    let is_pinned = IS_PINNED.load(Ordering::Relaxed);
-    let is_manually_hidden = IS_MANUALLY_HIDDEN.load(Ordering::Relaxed);
-
-    // 判斷前景視窗是否為 OSK 本身，避免在使用鍵盤時被隱藏 (免鎖原子讀取)
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let osk_hwnd = OSK_HWND.load(Ordering::Relaxed);
     let is_osk_focused = osk_hwnd != 0 && (fg_hwnd.0 as usize) == osk_hwnd;
 
-    // 偵測輸入法系統視窗與工作切換器，避免在過渡期誤記暫態視窗
     let fg_class = get_window_class(fg_hwnd);
-    let proc_name = get_process_name(fg_hwnd).to_lowercase();
     let is_search_or_start = crate::system::window_manager::is_search_or_start_window(fg_hwnd);
-    let is_task_switcher = fg_class == "TaskSwitcherWnd"
-        || fg_class == "XamlExplorerHostIslandWindow"
-        || fg_class == "MultitaskingViewFrame"
-        || (proc_name == "explorer.exe" && fg_class == "Windows.UI.Core.CoreWindow");
+    let is_transient = is_shell_or_transient_window(fg_hwnd);
+    let is_ime_candidate = is_ime_window_class_or_proc(fg_hwnd);
 
-    let is_ime_candidate = (fg_class.contains("IME")
-        || fg_class.contains("Candidate")
-        || fg_class == "LibImeWindow"
-        || fg_class.contains("Weasel")
-        || (fg_class == "Windows.UI.Core.CoreWindow" && proc_name == "textinputhost.exe"))
-        && !is_search_or_start;
+    // 若使用者正在 Alt+Tab 工作切換視窗中，暫不觸發切換更新，避免中途過渡畫面閃爍
+    if is_transient && (fg_class == "TaskSwitcherWnd" || fg_class == "XamlExplorerHostIslandWindow" || fg_class == "MultitaskingViewFrame") {
+        return;
+    }
 
-    // 記錄當前真正的應用程式視窗代碼 (排除 OSK、候選字窗、工作切換器與開始選單)
-    if !is_osk_focused && !fg_hwnd.0.is_null() && !is_ime_candidate && !is_task_switcher && !is_search_or_start {
+    // 記錄當前真正的應用程式視窗代碼 (排除 OSK、候選字窗、工作切換器、工作列與桌面)
+    if !is_osk_focused && !fg_hwnd.0.is_null() && !is_ime_candidate && !is_transient {
         let fg_val = fg_hwnd.0 as usize;
         LAST_FOREGROUND_HWND.store(fg_val, Ordering::Relaxed);
     }
+
+    let mut has_caret = check_caret();
+    if !has_caret {
+        has_caret = check_uia();
+    }
+
+    let target_val = get_effective_target_hwnd();
+    let display_hwnd = if !is_osk_focused && !is_transient && !is_ime_candidate && !fg_hwnd.0.is_null() {
+        fg_hwnd
+    } else if target_val != 0 {
+        HWND(target_val as _)
+    } else {
+        fg_hwnd
+    };
+    let app_name = get_window_display_name(display_hwnd);
+
+    let is_pinned = IS_PINNED.load(Ordering::Relaxed);
+    let is_manually_hidden = IS_MANUALLY_HIDDEN.load(Ordering::Relaxed);
 
     // 在進入互斥鎖前計算所有狀態，避免在持鎖期間產生任何鎖競態或二次呼叫死結
     let (_is_caps, _is_num) = crate::system::keyboard_simulator::get_locks();
@@ -592,20 +605,28 @@ pub fn start_detector(window: WebviewWindow) {
 
     update_osk_state();
 
-    // 專用焦點防抖工作執行緒：保證每次焦點改變 100% 被捕獲並更新，絕不遺漏
+    // 專用焦點防抖工作執行緒：保證每次焦點改變 100% 被捕獲並即時更新
     std::thread::spawn(|| {
         let rx = EVENT_TRIGGER.1.lock().unwrap();
         while let Ok(()) = rx.recv() {
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(Duration::from_millis(25));
             while rx.try_recv().is_ok() {}
             update_osk_state();
+
+            // 焦點切換後的快速跟進，確保視窗與輸入法完全就緒後的真實狀態
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+                update_osk_state();
+                std::thread::sleep(Duration::from_millis(150));
+                update_osk_state();
+            });
         }
     });
 
-    // 定時輪詢備援機制 (避讓中提升頻率至 200ms 以便開始選單關閉時即時恢復)
+    // 定時輪詢備援機制 (提升至 150ms，完全消除任何延遲感)
     std::thread::spawn(|| loop {
         let is_avoiding = crate::system::window_manager::IS_AVOIDING.load(Ordering::Relaxed);
-        let sleep_ms = if is_avoiding { 200 } else { 600 };
+        let sleep_ms = if is_avoiding { 120 } else { 150 };
         std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
         update_osk_state();
     });
