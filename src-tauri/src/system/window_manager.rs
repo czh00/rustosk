@@ -44,11 +44,180 @@ pub static IS_FOCUS_LOCKED: AtomicBool = AtomicBool::new(false);
 pub static IS_AVOIDING: AtomicBool = AtomicBool::new(false);
 static OUR_PID: AtomicIsize = AtomicIsize::new(0);
 static LAST_FOCUS_TIME: AtomicU64 = AtomicU64::new(0);
+static IS_POINTER_DOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_POINTER_ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static IS_MOUSE_TRACKING: AtomicBool = AtomicBool::new(false);
 
 lazy_static::lazy_static! {
     static ref KNOWN_HWNDS: Mutex<HashSet<isize>> = Mutex::new(HashSet::new());
     static ref USER_MANUAL_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     static ref PRE_AVOIDANCE_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+    static ref CACHED_WINDOW: Mutex<Option<WebviewWindow>> = Mutex::new(None);
+    static ref LAST_MOVE_XY: Mutex<(i32, i32)> = Mutex::new((i32::MIN, i32::MIN));
+}
+
+#[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: *mut std::ffi::c_void,
+    dw_hover_time: u32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumChildWindows(
+        hwnd_parent: *mut std::ffi::c_void,
+        lp_enum_func: unsafe extern "system" fn(*mut std::ffi::c_void, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+    fn EnableWindow(hwnd: *mut std::ffi::c_void, b_enable: i32) -> i32;
+    fn SetCapture(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn ReleaseCapture() -> i32;
+    fn ScreenToClient(hwnd: *mut std::ffi::c_void, lp_point: *mut POINT) -> i32;
+    fn TrackMouseEvent(lp_event_track: *mut TrackMouseEvent) -> i32;
+}
+
+unsafe extern "system" fn disable_child_proc(
+    child: *mut std::ffi::c_void,
+    our_pid_lparam: isize,
+) -> i32 {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(HWND(child), Some(&mut pid));
+    if pid as isize == our_pid_lparam {
+        EnableWindow(child, 0);
+    }
+    1
+}
+
+/// 停用主視窗內層 WebView2 子視窗的原生輸入，防止 WebView2 繞過 WS_EX_NOACTIVATE 搶奪焦點，
+/// 並改由外層 WS_EX_NOACTIVATE 視窗接收滑鼠與觸控訊息後轉發至前端。
+pub fn disable_webview_children(hwnd: HWND) {
+    let our_pid = OUR_PID.load(Ordering::SeqCst);
+    if hwnd.0.is_null() || our_pid == 0 {
+        return;
+    }
+    unsafe {
+        let _ = EnumChildWindows(hwnd.0, disable_child_proc, our_pid);
+    }
+}
+
+fn emit_osk_pointer(kind: &str, x: i32, y: i32, pointer_type: &str) {
+    let win = if let Ok(guard) = CACHED_WINDOW.lock() {
+        guard.as_ref().cloned()
+    } else {
+        None
+    };
+    if let Some(win) = win {
+        let _ = win.emit(
+            "osk_pointer",
+            serde_json::json!({
+                "kind": kind,
+                "x": x,
+                "y": y,
+                "pointerType": pointer_type
+            }),
+        );
+    }
+}
+
+fn hit_test_resize_dir(hwnd: HWND, x: i32, y: i32) -> Option<(isize, &'static str)> {
+    unsafe {
+        let mut rect = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
+
+        let border = 10;
+        let corner = 20;
+
+        let is_left = x < rect.left + border;
+        let is_right = x >= rect.right - border;
+        let is_top = y < rect.top + border;
+        let is_bottom = y >= rect.bottom - border;
+
+        let is_top_corner = y < rect.top + corner;
+        let is_bottom_corner = y >= rect.bottom - corner;
+        let is_left_corner = x < rect.left + corner;
+        let is_right_corner = x >= rect.right - corner;
+
+        if is_top_corner && is_left_corner {
+            return Some((HTTOPLEFT as isize, "topleft"));
+        }
+        if is_top_corner && is_right_corner {
+            return Some((HTTOPRIGHT as isize, "topright"));
+        }
+        if is_bottom_corner && is_left_corner {
+            return Some((HTBOTTOMLEFT as isize, "bottomleft"));
+        }
+        if is_bottom_corner && is_right_corner {
+            return Some((HTBOTTOMRIGHT as isize, "bottomright"));
+        }
+        if is_left {
+            return Some((HTLEFT as isize, "left"));
+        }
+        if is_right {
+            return Some((HTRIGHT as isize, "right"));
+        }
+        if is_top {
+            return Some((HTTOP as isize, "top"));
+        }
+        if is_bottom {
+            return Some((HTBOTTOM as isize, "bottom"));
+        }
+        None
+    }
+}
+
+#[tauri::command]
+pub fn init_noactivate_shield(window: WebviewWindow) {
+    if window.label() != "main" {
+        return;
+    }
+    if let Ok(mut guard) = CACHED_WINDOW.lock() {
+        *guard = Some(window.clone());
+    }
+    if let Ok(handle) = window.hwnd() {
+        let hwnd = HWND(handle.0 as _);
+        ensure_noactivate_exstyle(hwnd);
+        disable_webview_children(hwnd);
+    }
+}
+
+pub fn ensure_noactivate_exstyle(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = ((ex_style & !(0x00040000isize)) // 清除 WS_EX_APPWINDOW
+            | WS_EX_NOACTIVATE.0 as isize
+            | WS_EX_TOOLWINDOW.0 as isize
+            | WS_EX_TOPMOST.0 as isize) as isize;
+        if desired != ex_style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[tauri::command]
+pub fn start_manual_drag(window: WebviewWindow) {
+    if window.label() != "main" {
+        return;
+    }
+    if let Ok(handle) = window.hwnd() {
+        start_manual_interaction(HWND(handle.0 as _), None);
+    }
 }
 
 pub fn is_search_or_start_window(hwnd: HWND) -> bool {
@@ -343,8 +512,9 @@ fn start_manual_interaction(hwnd: HWND, direction: Option<&'static str>) {
 
             std::thread::sleep(std::time::Duration::from_millis(10));
             loop {
-                // 檢查左鍵是否仍按下 (支援滑鼠與大多數觸控)
-                if GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 == 0 {
+                // 檢查左鍵或觸控指標是否仍按下
+                let lbutton_down = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0;
+                if !lbutton_down && !IS_POINTER_DOWN.load(Ordering::Relaxed) {
                     break;
                 }
 
@@ -722,6 +892,8 @@ pub fn show_osk_no_activate() {
     if hwnd_ptr != 0 {
         unsafe {
             let hwnd = HWND(hwnd_ptr as _);
+            ensure_noactivate_exstyle(hwnd);
+            disable_webview_children(hwnd);
             
             // 實作自動避讓 (Avoidance) 邏輯
             // 無論是否在固定模式 (IS_PINNED) 下，遇到開始選單或搜尋時都應該避讓
@@ -812,65 +984,169 @@ unsafe extern "system" fn osk_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    const WM_PARENTNOTIFY: u32 = 0x0210;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const WM_POINTERUPDATE: u32 = 0x0245;
+    const WM_POINTERDOWN: u32 = 0x0246;
+    const WM_POINTERUP: u32 = 0x0247;
+    const WM_POINTERCAPTURECHANGED: u32 = 0x024C;
+    const WM_CREATE_NOTIFY: usize = 1;
+
+    const WM_STYLECHANGING: u32 = 0x007C;
+    if msg == WM_STYLECHANGING && (wparam.0 as i32) == GWL_EXSTYLE.0 {
+        #[repr(C)]
+        struct StyleStruct {
+            style_old: u32,
+            style_new: u32,
+        }
+        let ss = &mut *(lparam.0 as *mut StyleStruct);
+        ss.style_new = (ss.style_new & !0x00040000) | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+    }
+
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as i32 as isize);
+    }
+
+    if msg == WM_PARENTNOTIFY && (wparam.0 & 0xFFFF) == WM_CREATE_NOTIFY {
+        disable_webview_children(hwnd);
+    }
+
+    if msg == WM_LBUTTONDOWN {
+        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        SetCapture(hwnd.0);
+        if let Ok(mut last) = LAST_MOVE_XY.lock() {
+            *last = (x, y);
+        }
+        emit_osk_pointer("down", x, y, "mouse");
+        return LRESULT(0);
+    }
+
+    if msg == WM_MOUSEMOVE {
+        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        if !IS_MOUSE_TRACKING.swap(true, Ordering::Relaxed) {
+            let mut tme = TrackMouseEvent {
+                cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
+                dw_flags: 0x00000002, // TME_LEAVE
+                hwnd_track: hwnd.0,
+                dw_hover_time: 0,
+            };
+            TrackMouseEvent(&mut tme);
+        }
+        let changed = if let Ok(mut last) = LAST_MOVE_XY.lock() {
+            if *last != (x, y) {
+                *last = (x, y);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if changed {
+            emit_osk_pointer("move", x, y, "mouse");
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_LBUTTONUP {
+        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        let _ = ReleaseCapture();
+        emit_osk_pointer("up", x, y, "mouse");
+        return LRESULT(0);
+    }
+
+    if msg == WM_MOUSELEAVE {
+        IS_MOUSE_TRACKING.store(false, Ordering::Relaxed);
+        if let Ok(mut last) = LAST_MOVE_XY.lock() {
+            *last = (i32::MIN, i32::MIN);
+        }
+        emit_osk_pointer("leave", -1, -1, "mouse");
+        return LRESULT(0);
+    }
+
+    if msg == WM_POINTERDOWN {
+        let pointer_id = (wparam.0 & 0xFFFF) as u16;
+        let screen_x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        ACTIVE_POINTER_ID.store(pointer_id, Ordering::Relaxed);
+        IS_POINTER_DOWN.store(true, Ordering::Relaxed);
+
+        if let Some((_, dir)) = hit_test_resize_dir(hwnd, screen_x, screen_y) {
+            start_manual_interaction(hwnd, Some(dir));
+            return LRESULT(0);
+        }
+
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        ScreenToClient(hwnd.0, &mut pt);
+        if let Ok(mut last) = LAST_MOVE_XY.lock() {
+            *last = (pt.x, pt.y);
+        }
+        emit_osk_pointer("down", pt.x, pt.y, "touch");
+        return LRESULT(0);
+    }
+
+    if msg == WM_POINTERUPDATE {
+        let pointer_id = (wparam.0 & 0xFFFF) as u16;
+        if IS_POINTER_DOWN.load(Ordering::Relaxed)
+            && ACTIVE_POINTER_ID.load(Ordering::Relaxed) == pointer_id
+        {
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            ScreenToClient(hwnd.0, &mut pt);
+            let changed = if let Ok(mut last) = LAST_MOVE_XY.lock() {
+                if *last != (pt.x, pt.y) {
+                    *last = (pt.x, pt.y);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if changed {
+                emit_osk_pointer("move", pt.x, pt.y, "touch");
+            }
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_POINTERUP || msg == WM_POINTERCAPTURECHANGED {
+        let pointer_id = (wparam.0 & 0xFFFF) as u16;
+        if ACTIVE_POINTER_ID.load(Ordering::Relaxed) == pointer_id
+            || msg == WM_POINTERCAPTURECHANGED
+        {
+            ACTIVE_POINTER_ID.store(0, Ordering::Relaxed);
+            IS_POINTER_DOWN.store(false, Ordering::Relaxed);
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            ScreenToClient(hwnd.0, &mut pt);
+            emit_osk_pointer("up", pt.x, pt.y, "touch");
+        }
+        return LRESULT(0);
     }
 
     if msg == WM_NCHITTEST {
         let x = (lparam.0 & 0xFFFF) as i16 as i32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
-        let mut rect = RECT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
-
-        let border = 10;
-        let corner = 20;
-
-        let is_left = x < rect.left + border;
-        let is_right = x >= rect.right - border;
-        let is_top = y < rect.top + border;
-        let is_bottom = y >= rect.bottom - border;
-
-        let is_top_corner = y < rect.top + corner;
-        let is_bottom_corner = y >= rect.bottom - corner;
-        let is_left_corner = x < rect.left + corner;
-        let is_right_corner = x >= rect.right - corner;
-
-        // 優先判定角落
-        if is_top_corner && is_left_corner {
-            return LRESULT(HTTOPLEFT as isize);
-        }
-        if is_top_corner && is_right_corner {
-            return LRESULT(HTTOPRIGHT as isize);
-        }
-        if is_bottom_corner && is_left_corner {
-            return LRESULT(HTBOTTOMLEFT as isize);
-        }
-        if is_bottom_corner && is_right_corner {
-            return LRESULT(HTBOTTOMRIGHT as isize);
+        if let Some((ht, _)) = hit_test_resize_dir(hwnd, x, y) {
+            return LRESULT(ht);
         }
 
-        // 判定邊緣 (10px 範圍)
-        if is_left {
-            return LRESULT(HTLEFT as isize);
-        }
-        if is_right {
-            return LRESULT(HTRIGHT as isize);
-        }
-        if is_top {
-            return LRESULT(HTTOP as isize);
-        }
-        if is_bottom {
-            return LRESULT(HTBOTTOM as isize);
-        }
-
-        // 判定標題列按鈕區 (右側約 300px 範圍，高度 24px)
-        // 回傳 HTCLIENT 讓 WebView2 (及 touch) 能正常點擊按鈕
-        if y < rect.top + 24 && x > rect.right - 300 {
-            return LRESULT(HTCLIENT as i32 as isize);
-        }
-
-        // 其他區域由系統處理 (包括 -webkit-app-region: drag)
+        return LRESULT(HTCLIENT as i32 as isize);
     }
 
     if msg == WM_SYSCOMMAND {
@@ -1040,6 +1316,9 @@ pub fn setup_osk_window(window: &WebviewWindow) {
     };
     let hwnd = HWND(hwnd_ptr as _);
     CACHED_HWND.store(hwnd_ptr, Ordering::Relaxed);
+    if let Ok(mut guard) = CACHED_WINDOW.lock() {
+        *guard = Some(window.clone());
+    }
     
     OUR_PID.store(unsafe { windows::Win32::System::Threading::GetCurrentProcessId() } as isize, Ordering::SeqCst);
     register_hwnd(hwnd_ptr);
@@ -1047,30 +1326,7 @@ pub fn setup_osk_window(window: &WebviewWindow) {
     unsafe {
         let prop_name: Vec<u16> = "IS_RUSTOSK_WINDOW\0".encode_utf16().collect();
         let _ = SetPropW(hwnd, PCWSTR::from_raw(prop_name.as_ptr()), HANDLE(1 as *mut _));
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if ex_style != 0 {
-            // 強制加上 WS_EX_TOPMOST 確保永遠置頂
-            let _ = SetWindowLongPtrW(
-                hwnd,
-                GWL_EXSTYLE,
-                (ex_style
-                    | WS_EX_NOACTIVATE.0 as isize
-                    | WS_EX_TOOLWINDOW.0 as isize
-                    | WS_EX_TOPMOST.0 as isize) as isize,
-            );
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE
-                    | SWP_NOSIZE
-                    | SWP_NOACTIVATE
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
-            );
-        }
+        ensure_noactivate_exstyle(hwnd);
 
         let current_wndproc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if current_wndproc != osk_wndproc as *const () as isize {
@@ -1090,6 +1346,9 @@ pub fn setup_osk_window(window: &WebviewWindow) {
             .encode_utf16()
             .collect();
         let _ = SetPropW(hwnd, PCWSTR(prop_name.as_ptr()), HANDLE(1 as *mut _));
+
+        // 停用內層 WebView2 子視窗的原生輸入，改由外層 WS_EX_NOACTIVATE 視窗分派
+        disable_webview_children(hwnd);
     }
 }
 

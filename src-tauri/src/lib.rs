@@ -41,6 +41,8 @@ pub fn run() {
             system::window_manager::set_topmost,
             system::window_manager::start_poll_drag,
             system::window_manager::start_poll_resize,
+            system::window_manager::init_noactivate_shield,
+            system::window_manager::start_manual_drag,
             system::window_manager::execute_app,
             system::window_manager::set_recording_mode,
             system::window_manager::stop_macro,
@@ -52,9 +54,9 @@ pub fn run() {
         .setup(|app| {
             let window = app.get_webview_window("main").unwrap();
 
-            // 初始化 OSK 視窗樣式
+            // 初始化 OSK 視窗樣式並以不搶焦點方式顯示
             setup_osk_window(&window);
-            let _ = window.show();
+            system::window_manager::show_osk_no_activate();
 
             // 初始化全域實體鍵盤掛鉤
             system::input_hook::init_global_hook(app.handle().clone());

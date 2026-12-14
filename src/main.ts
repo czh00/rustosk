@@ -153,6 +153,8 @@ async function initApp() {
     syncUIState();
     updateKeyboardDynamicMod();
     setupTooltips();
+    setupNativePointerBridge();
+    await invoke('init_noactivate_shield').catch(() => {});
 
     // 4. Sync metadata and backend state
     try {
@@ -868,37 +870,178 @@ function getLabelColor(key: KeyDefinition, char: string, colors: any, isShift: b
     return key.tlColor || colors.colorTl;
 }
 
+let usingNativePointerShield = false;
+let onCanvasDown: ((clientX: number, clientY: number) => void) | null = null;
+let onCanvasMove: ((clientX: number, clientY: number) => void) | null = null;
+let onCanvasUp: ((clientX: number, clientY: number) => Promise<void>) | null = null;
+let onCanvasLeave: (() => void) | null = null;
+let tooltipShowFn: ((target: HTMLElement) => void) | null = null;
+let tooltipHideFn: (() => void) | null = null;
+let tooltipTouchFn: (() => void) | null = null;
+
+function setupNativePointerBridge() {
+    let draggingSlider: HTMLInputElement | null = null;
+    let pressedToolBtn: HTMLElement | null = null;
+    let activeCanvasDown = false;
+    let lastTipTarget: HTMLElement | null = null;
+
+    const updateSliderFromClientX = (slider: HTMLInputElement, clientX: number) => {
+        const rect = slider.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const min = parseFloat(slider.min || '0');
+        const max = parseFloat(slider.max || '1');
+        const step = parseFloat(slider.step || '0.05');
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        let raw = min + ratio * (max - min);
+        if (step > 0) {
+            raw = Math.round((raw - min) / step) * step + min;
+        }
+        const clamped = Math.min(max, Math.max(min, Number(raw.toFixed(4))));
+        if (parseFloat(slider.value) !== clamped) {
+            slider.value = clamped.toString();
+            slider.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+    };
+
+    listen('osk_pointer', async (event: any) => {
+        usingNativePointerShield = true;
+        const { kind, x, y, pointerType } = event.payload as {
+            kind: 'down' | 'move' | 'up' | 'leave';
+            x: number;
+            y: number;
+            pointerType: 'mouse' | 'touch';
+        };
+
+        if (kind === 'leave') {
+            lastTipTarget = null;
+            tooltipHideFn?.();
+            onCanvasLeave?.();
+            return;
+        }
+
+        const dpr = window.devicePixelRatio || 1;
+        const clientX = x / dpr;
+        const clientY = y / dpr;
+
+        if (pointerType === 'touch') {
+            lastTipTarget = null;
+            tooltipTouchFn?.();
+        }
+
+        const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+
+        if (kind === 'down') {
+            if (el?.id === 'opacity-slider') {
+                draggingSlider = el as HTMLInputElement;
+                updateSliderFromClientX(draggingSlider, clientX);
+                return;
+            }
+            const btn = el?.closest('.tool-btn') as HTMLElement | null;
+            if (btn) {
+                pressedToolBtn = btn;
+                return;
+            }
+            const canvas = document.getElementById('keyboard-canvas');
+            if (canvas && (el === canvas || el?.closest('#keys-container'))) {
+                activeCanvasDown = true;
+                lastTipTarget = null;
+                tooltipHideFn?.();
+                onCanvasDown?.(clientX, clientY);
+                return;
+            }
+            if (el?.closest('#toolbar')) {
+                lastTipTarget = null;
+                tooltipHideFn?.();
+                invoke('start_manual_drag').catch(() => {});
+            }
+            return;
+        }
+
+        if (kind === 'move') {
+            if (draggingSlider) {
+                updateSliderFromClientX(draggingSlider, clientX);
+                return;
+            }
+            if (activeCanvasDown) {
+                onCanvasMove?.(clientX, clientY);
+                return;
+            }
+            if (pointerType === 'mouse') {
+                const tipTarget = el?.closest('[data-tip]') as HTMLElement | null;
+                if (tipTarget && el?.id !== 'keyboard-canvas') {
+                    if (lastTipTarget !== tipTarget) {
+                        lastTipTarget = tipTarget;
+                        tooltipShowFn?.(tipTarget);
+                    }
+                } else if (lastTipTarget) {
+                    lastTipTarget = null;
+                    tooltipHideFn?.();
+                }
+            }
+            const canvas = document.getElementById('keyboard-canvas');
+            if (canvas && (el === canvas || el?.closest('#keys-container'))) {
+                onCanvasMove?.(clientX, clientY);
+            } else {
+                onCanvasLeave?.();
+            }
+            return;
+        }
+
+        if (kind === 'up') {
+            if (draggingSlider) {
+                updateSliderFromClientX(draggingSlider, clientX);
+                draggingSlider = null;
+            }
+            if (pressedToolBtn) {
+                const releaseBtn = el?.closest('.tool-btn') as HTMLElement | null;
+                const targetBtn = pressedToolBtn;
+                pressedToolBtn = null;
+                if (releaseBtn === targetBtn) {
+                    targetBtn.click();
+                }
+            }
+            if (activeCanvasDown || pressedKey || isDraggingKey || longPressTimer) {
+                activeCanvasDown = false;
+                await onCanvasUp?.(clientX, clientY);
+            }
+        }
+    });
+}
+
 function initCanvasEvents() {
     const canvas = document.getElementById('keyboard-canvas') as HTMLCanvasElement;
     if (!canvas) return;
 
-    canvas.addEventListener('pointerdown', (e) => {
+    onCanvasDown = (clientX: number, clientY: number) => {
         const rect = canvas.getBoundingClientRect();
         const appScale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-scale') || "1");
-        const x = (e.clientX - rect.left) / appScale;
-        const y = (e.clientY - rect.top) / appScale;
+        const x = (clientX - rect.left) / appScale;
+        const y = (clientY - rect.top) / appScale;
 
         const hit = keyRects.find(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
         if (hit) {
             if (!isEditMode) {
+                if (pressedKey && pressedKey.key !== hit.key) {
+                    handleKeyReleaseDirect(pressedKey.key);
+                }
                 pressedKey = { key: hit.key, rect: hit };
                 handleKeyPressDirect(hit.key);
                 renderKeys();
             } else {
-                handleEditDragStart(e, hit);
+                handleEditDragStart(clientX, clientY, hit);
             }
         }
-    });
+    };
 
-    canvas.addEventListener('pointermove', (e) => {
+    onCanvasMove = (clientX: number, clientY: number) => {
         const rect = canvas.getBoundingClientRect();
         const appScale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-scale') || "1");
-        const x = (e.clientX - rect.left) / appScale;
-        const y = (e.clientY - rect.top) / appScale;
+        const x = (clientX - rect.left) / appScale;
+        const y = (clientY - rect.top) / appScale;
 
         if (longPressTimer) {
-            const dx = Math.abs(e.clientX - dragStartX);
-            const dy = Math.abs(e.clientY - dragStartY);
+            const dx = Math.abs(clientX - dragStartX);
+            const dy = Math.abs(clientY - dragStartY);
             if (dx > 8 || dy > 8) {
                 clearTimeout(longPressTimer);
                 longPressTimer = null;
@@ -910,8 +1053,8 @@ function initCanvasEvents() {
         }
 
         if (isDraggingKey) {
-            dragCurrentX = e.clientX;
-            dragCurrentY = e.clientY;
+            dragCurrentX = clientX;
+            dragCurrentY = clientY;
 
             const hit = keyRects.find(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
             if (hit) {
@@ -929,19 +1072,21 @@ function initCanvasEvents() {
             hoverKey = hit?.key || null;
             renderKeys();
         }
-    });
+    };
 
-    canvas.addEventListener('mouseleave', () => {
-        hoverKey = null;
-        renderKeys();
-    });
+    onCanvasLeave = () => {
+        if (hoverKey !== null) {
+            hoverKey = null;
+            renderKeys();
+        }
+    };
 
-    window.addEventListener('pointerup', async (e) => {
+    onCanvasUp = async (clientX: number, clientY: number) => {
         if (isDraggingKey && dragSourcePos) {
             const rect = canvas.getBoundingClientRect();
             const appScale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-scale') || "1");
-            const x = (e.clientX - rect.left) / appScale;
-            const y = (e.clientY - rect.top) / appScale;
+            const x = (clientX - rect.left) / appScale;
+            const y = (clientY - rect.top) / appScale;
 
             const target = keyRects.find(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
             if (target && (target.row !== dragSourcePos.row || target.col !== dragSourcePos.col)) {
@@ -977,8 +1122,8 @@ function initCanvasEvents() {
         if (isEditMode && longPressTimer && !isDraggingKey) {
             const rect = canvas.getBoundingClientRect();
             const appScale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-scale') || "1");
-            const x = (e.clientX - rect.left) / appScale;
-            const y = (e.clientY - rect.top) / appScale;
+            const x = (clientX - rect.left) / appScale;
+            const y = (clientY - rect.top) / appScale;
             const hit = keyRects.find(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
 
             if (hit && lastEditorData) {
@@ -1047,6 +1192,26 @@ function initCanvasEvents() {
             longPressTimer = null;
         }
         renderKeys();
+    };
+
+    canvas.addEventListener('pointerdown', (e) => {
+        if (usingNativePointerShield) return;
+        onCanvasDown?.(e.clientX, e.clientY);
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+        if (usingNativePointerShield) return;
+        onCanvasMove?.(e.clientX, e.clientY);
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+        if (usingNativePointerShield) return;
+        onCanvasLeave?.();
+    });
+
+    window.addEventListener('pointerup', async (e) => {
+        if (usingNativePointerShield) return;
+        await onCanvasUp?.(e.clientX, e.clientY);
     });
 }
 
@@ -1197,9 +1362,9 @@ async function handleKeyReleaseDirect(key: KeyDefinition) {
     }
 }
 
-function handleEditDragStart(e: PointerEvent, hit: any) {
-    dragStartX = e.clientX;
-    dragStartY = e.clientY;
+function handleEditDragStart(clientX: number, clientY: number, hit: any) {
+    dragStartX = clientX;
+    dragStartY = clientY;
     dragSourcePos = { row: hit.row, col: hit.col };
     isDraggingKey = false;
 
@@ -2069,6 +2234,13 @@ function setupTooltips() {
         tooltipTimeout = setTimeout(hideTooltip, 3000);
     };
 
+    tooltipShowFn = showTooltip;
+    tooltipHideFn = hideTooltip;
+    tooltipTouchFn = () => {
+        lastTouchTime = Date.now();
+        hideTooltip();
+    };
+
     // 觸控螢幕防護：觸控開始或觸控指針按下/移動時，立刻關閉提示並記錄時間
     window.addEventListener('touchstart', () => {
         lastTouchTime = Date.now();
@@ -2141,7 +2313,7 @@ function setupTooltips() {
     // 究極防護：定時監控機制 (Watchdog)
     setInterval(() => {
         if (currentHoverTarget) {
-            if (Date.now() - lastTouchTime < 1000 || !currentHoverTarget.matches(':hover')) {
+            if (Date.now() - lastTouchTime < 1000 || (!usingNativePointerShield && !currentHoverTarget.matches(':hover'))) {
                 hideTooltip();
             }
         }

@@ -1,4 +1,5 @@
 use lazy_static::lazy_static;
+use std::collections::HashSet;
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, WebviewWindow};
 
@@ -25,9 +26,10 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW, GetWindowThreadProcessId,
-    SendMessageTimeoutW, EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, GUITHREADINFO, GUI_CARETBLINKING,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL,
+    FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, SendMessageTimeoutW, EVENT_OBJECT_FOCUS,
+    EVENT_SYSTEM_FOREGROUND, GUITHREADINFO, GUI_CARETBLINKING, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL,
 };
 lazy_static! {
     static ref GLOBAL_WINDOW: Mutex<Option<WebviewWindow>> = Mutex::new(None);
@@ -36,10 +38,45 @@ lazy_static! {
     pub static ref WAS_CHINESE_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     pub static ref LAST_ZH_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ref LAST_FOREGROUND_HWND: AtomicUsize = AtomicUsize::new(0);
+    static ref LAST_FOCUS_HWND: AtomicUsize = AtomicUsize::new(0);
+    static ref CONVERSION_AWARE_IME_WNDS: Mutex<HashSet<(usize, usize)>> = Mutex::new(HashSet::new());
     static ref EVENT_TRIGGER: (std::sync::mpsc::Sender<()>, Mutex<std::sync::mpsc::Receiver<()>>) = {
         let (tx, rx) = std::sync::mpsc::channel();
         (tx, Mutex::new(rx))
     };
+}
+
+/// 判斷該 IME 視窗是否採用 IME_CMODE_NATIVE 區分中/英文模式 (例如兩儀輸入法 DualityIME、微軟新注音)。
+/// DualityIME 切換英文時僅清除 TF_CONVERSIONMODE_NATIVE (res_conv == 0)，但保持 OPENCLOSE == TRUE (res_open == 1)；
+/// 若直接將 res_conv == 0 視為小狼毫規則 (is_zh = is_open)，會導致 DualityIME 英文模式誤判為中文。
+fn is_conversion_aware_ime(ime_wnd: usize, hkl: usize, conv_val: usize) -> bool {
+    if conv_val != 0 {
+        if let Ok(mut set) = CONVERSION_AWARE_IME_WNDS.lock() {
+            if set.len() > 128 {
+                set.clear();
+            }
+            set.insert((ime_wnd, hkl));
+        }
+        return true;
+    }
+
+    if let Ok(set) = CONVERSION_AWARE_IME_WNDS.lock() {
+        if set.contains(&(ime_wnd, hkl)) {
+            return true;
+        }
+    }
+
+    // DualityIME 在 Windows 11 24H2+ 預設註冊於中文(香港) 0x0C04
+    let lang_id = hkl & 0xFFFF;
+    if lang_id == 0x0C04 {
+        return true;
+    }
+
+    // 若系統未執行小狼毫 (Weasel)，則 is_open=1 且 res_conv=0 應依 native 旗標判定為英文模式 (如 DualityIME / 微軟新注音)
+    unsafe {
+        let weasel = FindWindowW(windows::core::w!("WeaselIPCWindow_1.0"), windows::core::PCWSTR::null());
+        !matches!(weasel, Ok(h) if !h.0.is_null())
+    }
 }
 
 pub fn clear_imm_confirmed() {
@@ -240,7 +277,8 @@ pub fn check_caret() -> bool {
             ..Default::default()
         };
 
-        if GetGUIThreadInfo(t_id, &mut gui_info).is_ok() {
+        // Windows 11 記事本等跨執行緒子視窗架構 (如 RichEditD2DPT) 需用 tid=0 查詢前景真實焦點執行緒
+        if GetGUIThreadInfo(0, &mut gui_info).is_ok() || GetGUIThreadInfo(t_id, &mut gui_info).is_ok() {
             // 模式 1: 原生閃爍游標偵測 (如 Notepad)
             if (gui_info.flags.0 & GUI_CARETBLINKING.0) != 0 {
                 return true;
@@ -314,10 +352,26 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
             ..Default::default()
         };
 
-        let target_hwnd = if GetGUIThreadInfo(thread_id, &mut gui_info).is_ok() && !gui_info.hwndFocus.0.is_null() {
+        let got_gui = if target_top_hwnd == hwnd_fore {
+            GetGUIThreadInfo(0, &mut gui_info).is_ok() || GetGUIThreadInfo(thread_id, &mut gui_info).is_ok()
+        } else {
+            GetGUIThreadInfo(thread_id, &mut gui_info).is_ok()
+        };
+
+        let target_hwnd = if got_gui && !gui_info.hwndFocus.0.is_null() {
             gui_info.hwndFocus
         } else {
-            target_top_hwnd
+            let last_focus = LAST_FOCUS_HWND.load(Ordering::Relaxed);
+            if last_focus != 0 {
+                let focus_h = HWND(last_focus as _);
+                if IsWindow(focus_h).as_bool() && GetAncestor(focus_h, GA_ROOT) == target_top_hwnd {
+                    focus_h
+                } else {
+                    target_top_hwnd
+                }
+            } else {
+                target_top_hwnd
+            }
         };
 
         let mut target_pid = 0;
@@ -376,17 +430,15 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
                 let is_open = res_open != 0;
                 let is_native = (res_conv as u32 & IME_CMODE_NATIVE.0) != 0;
 
-                // A. 微軟新注音 / 微軟拼音：ok_conv 成功且 res_conv != 0
-                // 在微軟新注音下，輸入法開啟時以 native 旗標區分中英
-                if ok_conv.0 != 0 && res_conv != 0 {
+                // A. 支援 IME_CMODE_NATIVE 轉換模式旗標的輸入法 (微軟新注音、兩儀輸入法 DualityIME 等)
+                if ok_conv.0 != 0 && is_conversion_aware_ime(effective_ime_wnd.0 as usize, hkl.0 as usize, res_conv) {
                     let is_zh = is_open && is_native;
                     LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
                     return is_zh;
                 }
 
-                // B. 小狼毫 Weasel 及其他標準 IMM32 輸入法：
+                // B. 小狼毫 Weasel 及其他僅以 open status 區分中英的標準 IMM32 輸入法：
                 // 依據 IMM32 規範，res_open != 0 為中文，res_open == 0 為英文
-                // 即時依據當前視窗狀態回傳，不記錄也不依賴舊狀態
                 let is_zh = is_open;
                 LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
                 return is_zh;
@@ -404,7 +456,7 @@ pub fn is_ime_active_details(_is_app_switch: bool) -> bool {
                     let ok_conv = ImmGetConversionStatus(himc, Some(&mut conv), Some(&mut sent)).as_bool();
                     let _ = ImmReleaseContext(h, himc);
 
-                    if ok_conv && conv.0 != 0 {
+                    if ok_conv && is_conversion_aware_ime(h.0 as usize, hkl.0 as usize, conv.0 as usize) {
                         let is_zh = is_open && ((conv.0 & IME_CMODE_NATIVE.0) != 0);
                         LAST_ZH_STATE.store(is_zh, Ordering::Relaxed);
                         return is_zh;
@@ -536,6 +588,18 @@ pub fn update_osk_state() {
     if !is_osk_focused && !fg_hwnd.0.is_null() && !is_ime_candidate && !is_transient {
         let fg_val = fg_hwnd.0 as usize;
         LAST_FOREGROUND_HWND.store(fg_val, Ordering::Relaxed);
+
+        unsafe {
+            let mut gui_info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(0, &mut gui_info).is_ok() && !gui_info.hwndFocus.0.is_null() {
+                LAST_FOCUS_HWND.store(gui_info.hwndFocus.0 as usize, Ordering::Relaxed);
+            } else {
+                LAST_FOCUS_HWND.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     let mut has_caret = check_caret();

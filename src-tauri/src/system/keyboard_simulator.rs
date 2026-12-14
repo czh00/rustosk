@@ -1,15 +1,18 @@
 use std::mem::size_of;
+use std::sync::atomic::Ordering;
 use tauri::command;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+    GetAsyncKeyState, GetKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+    VIRTUAL_KEY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 /// 判斷是否為擴展鍵 (如方向鍵、功能鍵區等)
 fn is_extended_key(vk: u16) -> bool {
     (0x21..=0x2E).contains(&vk)
-        || (0x25..=0x28).contains(&vk)
-        || matches!(vk, 0xA1 | 0xA3 | 0xA5 | 0x5B | 0x5C)
+        || matches!(vk, 0x6F | 0xA1 | 0xA3 | 0xA5 | 0x5B | 0x5C)
 }
 
 #[command]
@@ -19,25 +22,48 @@ pub fn simulate_key(vk_code: u16, is_key_up: bool) {
 
 pub fn simulate_key_native(vk_code: u16, is_key_up: bool) {
     unsafe {
+        let fg = GetForegroundWindow();
+        let osk_hwnd = crate::system::input_detector::OSK_HWND.load(Ordering::Relaxed);
+        if !is_key_up && osk_hwnd != 0 && (fg.0 as usize) == osk_hwnd {
+            let target_val = crate::system::input_detector::get_effective_target_hwnd();
+            if target_val != 0 && target_val != osk_hwnd {
+                let _ = SetForegroundWindow(HWND(target_val as _));
+            }
+        }
+
         let scan_code = MapVirtualKeyW(vk_code as u32, MAPVK_VK_TO_VSC) as u16;
-        
+
         let mut flags = if is_key_up {
-            windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0x0002) // KEYEVENTF_KEYUP
+            KEYEVENTF_KEYUP
         } else {
-            windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
+            KEYBD_EVENT_FLAGS(0)
         };
 
         if is_extended_key(vk_code) {
-            flags |= windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0x0001); // KEYEVENTF_EXTENDEDKEY
+            flags |= KEYEVENTF_EXTENDEDKEY;
         }
 
-        // 使用較老但有時在特定環境下更穩定的 keybd_event
-        windows::Win32::UI::Input::KeyboardAndMouse::keybd_event(
-            vk_code as u8,
-            scan_code as u8,
-            flags,
-            0,
-        );
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk_code),
+                    wScan: scan_code,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        if SendInput(&[input], size_of::<INPUT>() as i32) == 0 {
+            windows::Win32::UI::Input::KeyboardAndMouse::keybd_event(
+                vk_code as u8,
+                scan_code as u8,
+                flags,
+                0,
+            );
+        }
     }
 }
 
@@ -113,7 +139,7 @@ pub fn simulate_combination(vk_codes: Vec<u8>) {
     }
 }
 
-use windows::Win32::Foundation::{HANDLE, HWND, HGLOBAL};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
     SetClipboardData,
